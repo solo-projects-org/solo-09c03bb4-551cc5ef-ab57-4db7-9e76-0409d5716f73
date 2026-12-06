@@ -1,26 +1,18 @@
-"""Flask 应用：页面 + JSON API + 报告下载。"""
+"""盲测比对主流程的 Flask 页面与 JSON/下载接口。
+
+四步：① 上传试样清单 → ② 勾选换辊段测次开盲测批 → ③ 贴签对照与两轮送检、
+回传、补发、解盲 → ④ 反复查看固定解盲结果。
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
 from urllib.parse import quote
 
-from flask import (
-    Flask,
-    Response,
-    jsonify,
-    render_template,
-    request,
-)
+from flask import Flask, Response, jsonify, render_template, request
 
-from . import db
-from .engine import evaluate_selection, search_parameters
-from .parser import CSVParseError, load_sample_bytes, parse_csv
-from .report import build_report_csv, report_filename
-from .sample_data import SAMPLE_LABELS
-
-MAX_K = 200
-MAX_H = 1_000_000  # 仅为防止异常大整数拖慢枚举；业务上 h 为微米阈值
+from . import db, report, returns, service
+from .parser import CSVParseError, load_sample_bytes, parse_records_csv, parse_return_csv
 
 
 def create_app(config: dict | None = None) -> Flask:
@@ -36,7 +28,7 @@ def create_app(config: dict | None = None) -> Flask:
     db.init_db()
     app.teardown_appcontext(db.close_db)
 
-    # ------------------------------------------------------------------ 页面
+    # ---------------------------------------------------------------- 页面
 
     @app.get("/")
     def index():
@@ -44,31 +36,26 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/health")
     def health():
-        return jsonify({"ok": True, "service": "aluminum-thickness-warning"})
+        return jsonify({"ok": True, "service": "aluminum-thickness-blind-test"})
 
-    # ------------------------------------------------------- 数据集与上传
+    # ---------------------------------------------------------------- 档案
 
     @app.get("/api/datasets")
     def api_list_datasets():
-        rows = db.list_datasets()
         return jsonify(
             [
                 {
-                    "id": r["id"],
-                    "name": r["name"],
-                    "is_sample": bool(r["is_sample"]),
-                    "created_at": r["created_at"],
-                    "segment_count": r["segment_count"],
-                    "measurement_count": r["measurement_count"],
-                    "labeled_count": r["labeled_count"],
+                    "id": row["id"],
+                    "name": row["name"],
+                    "is_sample": bool(row["is_sample"]),
+                    "created_at": row["created_at"],
+                    "segment_count": row["segment_count"],
+                    "measurement_count": row["measurement_count"],
+                    "batch_count": row["batch_count"],
                 }
-                for r in rows
+                for row in db.list_datasets()
             ]
         )
-
-    def _save_parsed(name: str, parsed, *, is_sample: bool) -> int:
-        dataset_id = db.create_dataset(name, parsed, is_sample=is_sample)
-        return dataset_id
 
     @app.post("/api/datasets/upload")
     def api_upload():
@@ -79,54 +66,30 @@ def create_app(config: dict | None = None) -> Flask:
         if not data.strip():
             return jsonify({"error": "上传文件为空"}), 400
         try:
-            parsed = parse_csv(data)
+            parsed = parse_records_csv(data)
         except CSVParseError as exc:
             return jsonify({"error": str(exc)}), 400
-
         name = upload.filename
         if name.lower().endswith(".csv"):
             name = name[:-4]
-        dataset_id = _save_parsed(name, parsed, is_sample=False)
-        _, _, state = db.build_domain(dataset_id)
-        return jsonify(
-            {
-                "id": dataset_id,
-                "name": state["dataset"]["name"],
-                "segment_count": len(state["segments"]),
-                "measurement_count": sum(len(s["measurements"]) for s in state["segments"]),
-            }
-        ), 201
+        dataset_id = db.create_dataset(name, parsed, is_sample=False)
+        _, state = db.build_domain(dataset_id)
+        return jsonify({"id": dataset_id, **state["summary"]}), 201
 
     @app.post("/api/datasets/sample")
     def api_load_sample():
         try:
-            parsed = parse_csv(load_sample_bytes())
-        except CSVParseError as exc:  # 样例文件自身损坏属于部署问题
+            parsed = parse_records_csv(load_sample_bytes())
+        except CSVParseError as exc:  # 内置样例损坏属于部署问题
             return jsonify({"error": f"内置样例解析失败：{exc}"}), 500
-        dataset_id = _save_parsed("内置样例·试轧记录", parsed, is_sample=True)
-        # 附带与样例配套的已复核标注，使样例可一键试跑完整遴选流程；
-        # 这些标注与用户手工标注一样可更正、可清除。
-        for seg_row in db.get_segments(dataset_id):
-            spec = SAMPLE_LABELS.get(seg_row["seg_key"])
-            if spec is None:
-                continue
-            kind, start, end = spec
-            db.upsert_label(seg_row["id"], kind, start, end)
-        _, _, state = db.build_domain(dataset_id)
-        return jsonify(
-            {
-                "id": dataset_id,
-                "name": state["dataset"]["name"],
-                "segment_count": len(state["segments"]),
-                "measurement_count": sum(len(s["measurements"]) for s in state["segments"]),
-                "labeled_count": state["labeled_count"],
-            }
-        ), 201
+        dataset_id = db.create_dataset("内置样例·盲测试样清单", parsed, is_sample=True)
+        _, state = db.build_domain(dataset_id)
+        return jsonify({"id": dataset_id, **state["summary"]}), 201
 
     @app.get("/api/sample.csv")
     def api_sample_csv():
         sample_bytes = load_sample_bytes()
-        filename = "试轧记录样例.csv"
+        filename = "盲测试样清单样例.csv"
         return Response(
             sample_bytes,
             mimetype="text/csv",
@@ -139,232 +102,131 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/datasets/<int:dataset_id>/state")
     def api_state(dataset_id: int):
-        if db.get_dataset(dataset_id) is None:
+        dataset = db.get_dataset(dataset_id)
+        if dataset is None:
             return jsonify({"error": "试轧档案不存在"}), 404
-        _, _, state = db.build_domain(dataset_id)
+        _, state = db.build_domain(dataset_id)
         return jsonify(state)
 
-    # ------------------------------------------------------------- 标注
-
-    @app.put("/api/segments/<int:segment_id>/label")
-    def api_save_label(segment_id: int):
-        seg_row = db.get_db().execute(
-            "SELECT * FROM segments WHERE id = ?", (segment_id,)
-        ).fetchone()
-        if seg_row is None:
-            return jsonify({"error": "段不存在"}), 404
-
-        payload = request.get_json(silent=True) or {}
-        kind = payload.get("kind")
-        if kind not in ("stable", "interval"):
-            return jsonify({"error": "标注类型必须是 stable（稳定）或 interval（测次区间）"}), 400
-
-        measurements = db.get_measurements(segment_id)
-        meas_numbers = [r["meas_no"] for r in measurements]
-        min_m, max_m = min(meas_numbers), max(meas_numbers)
-
-        if kind == "stable":
-            db.upsert_label(segment_id, "stable", None, None)
-        else:
-            try:
-                start = _as_int(payload.get("start"), "区间起点")
-                end = _as_int(payload.get("end"), "区间终点")
-            except ValueError as exc:
-                return jsonify({"error": str(exc)}), 400
-            if start < 1 or end < 1:
-                return jsonify({"error": "测次号必须为正整数"}), 400
-            if start > end:
-                return jsonify({"error": f"区间起点 {start} 不能大于终点 {end}"}), 400
-            if not (min_m <= start <= max_m and min_m <= end <= max_m):
-                return jsonify(
-                    {
-                        "error": (
-                            f"区间端点必须落在该段实际测次号范围 [{min_m}, {max_m}] 内"
-                            f"（当前填写 [{start}, {end}]）"
-                        )
-                    }
-                ), 400
-            if start not in meas_numbers or end not in meas_numbers:
-                return jsonify(
-                    {
-                        "error": (
-                            f"区间首尾必须是该段存在的测次号；本段测次号为 "
-                            f"{_format_numbers(meas_numbers)}"
-                        )
-                    }
-                ), 400
-            db.upsert_label(segment_id, "interval", start, end)
-
-        label_row = db.get_label(segment_id)
-        return jsonify(
-            {"ok": True, "segment_id": segment_id, "label": _label_dict(label_row)}
-        )
-
-    @app.delete("/api/segments/<int:segment_id>/label")
-    def api_clear_label(segment_id: int):
-        seg_row = db.get_db().execute(
-            "SELECT * FROM segments WHERE id = ?", (segment_id,)
-        ).fetchone()
-        if seg_row is None:
-            return jsonify({"error": "段不存在"}), 404
-        db.delete_label(segment_id)
-        return jsonify({"ok": True})
-
-    # ------------------------------------------------------------- 搜索
-
-    @app.post("/api/datasets/<int:dataset_id>/search")
-    def api_search(dataset_id: int):
+    @app.get("/api/datasets/<int:dataset_id>/batches")
+    def api_list_batches(dataset_id: int):
         if db.get_dataset(dataset_id) is None:
             return jsonify({"error": "试轧档案不存在"}), 404
+        return jsonify([_batch_dict(b) for b in db.list_batches(dataset_id)])
+
+    # ---------------------------------------------------------------- 批次
+
+    @app.post("/api/batches")
+    def api_open_batch():
         payload = request.get_json(silent=True) or {}
         try:
-            k_max = _as_int(payload.get("k_max"), "k 搜索上限")
-            h_max = _as_int(payload.get("h_max"), "h 搜索上限")
+            segment_id = _as_int(payload.get("segment_id"), "换辊段")
+            start = _as_int(payload.get("start"), "区间起点")
+            end = _as_int(payload.get("end"), "区间终点")
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        batch_id = service.open_batch(segment_id, start, end)
+        return jsonify(_batch_detail(batch_id)), 201
 
-        if not (0 <= k_max <= MAX_K):
-            return jsonify({"error": f"k 搜索上限必须是 0..{MAX_K} 的整数"}), 400
-        if not (1 <= h_max <= MAX_H):
-            return jsonify({"error": f"h 搜索上限必须是 1..{MAX_H} 的正整数"}), 400
+    @app.get("/api/batches/<int:batch_id>")
+    def api_batch_detail(batch_id: int):
+        if db.get_batch(batch_id) is None:
+            return jsonify({"error": "盲测批次不存在"}), 404
+        return jsonify(_batch_detail(batch_id))
 
-        segments, labels, state = db.build_domain(dataset_id)
-        unlabeled = [s["seg_key"] for s in state["segments"] if s["label"] is None]
-        if unlabeled:
-            return (
-                jsonify(
-                    {
-                        "error": "请先完成全部段的标注，再搜索参数",
-                        "unlabeled": unlabeled,
-                    }
-                ),
-                400,
-            )
+    @app.get("/api/batches/<int:batch_id>/tagging")
+    def api_tagging(batch_id: int):
+        if db.get_batch(batch_id) is None:
+            return jsonify({"error": "盲测批次不存在"}), 404
+        sheet = service.get_tagging_sheet(batch_id)
+        sheet["progress"] = service.progress(batch_id)
+        sheet["unblind"] = _unblind_or_none(batch_id)
+        return jsonify(sheet)
 
-        results = search_parameters(segments, labels, k_max, h_max)
-        return jsonify(
-            {
-                "k_max": k_max,
-                "h_max": h_max,
-                "k_candidates": k_max + 1,
-                "feasible_count": len(results),
-                "results": [
-                    {"k": r.k, "h_min": r.h_min, "h_max": r.h_max} for r in results
-                ],
-            }
-        )
-
-    # ------------------------------------------------------- 已选参数
-
-    @app.put("/api/datasets/<int:dataset_id>/selection")
-    def api_set_selection(dataset_id: int):
-        if db.get_dataset(dataset_id) is None:
-            return jsonify({"error": "试轧档案不存在"}), 404
-        payload = request.get_json(silent=True) or {}
-        try:
-            k = _as_int(payload.get("k"), "k")
-            h = _as_int(payload.get("h"), "h")
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        if not (0 <= k <= MAX_K):
-            return jsonify({"error": f"k 必须是 0..{MAX_K} 的非负整数"}), 400
-        if h < 1:
-            return jsonify({"error": "h 必须是正整数"}), 400
-
-        segments, labels, _ = db.build_domain(dataset_id)
-        if len(labels) < len(segments):
-            unlabeled = [key for key in segments if key not in labels]
-            return jsonify({"error": "仍有段未标注，无法选择参数", "unlabeled": unlabeled}), 400
-
-        checks = evaluate_selection(segments, labels, k, h)
-        bad = [_check_dict(c) for c in checks if not c.ok]
-        if bad:
-            return (
-                jsonify(
-                    {
-                        "error": "该参数组不满足当前已保存标注，不能选择",
-                        "mismatches": bad,
-                    }
-                ),
-                409,
-            )
-
-        db.upsert_selection(dataset_id, k, h)
-        return jsonify({"ok": True, "selection": {"k": k, "h": h}, "checks": [_check_dict(c) for c in checks]})
-
-    @app.get("/api/datasets/<int:dataset_id>/preview")
-    def api_preview(dataset_id: int):
-        if db.get_dataset(dataset_id) is None:
-            return jsonify({"error": "试轧档案不存在"}), 404
-        segments, labels, state = db.build_domain(dataset_id)
-        selection = state["selection"]
-        if selection is None:
-            return jsonify({"selection": None, "checks": [], "valid": False})
-
-        k, h = selection["k"], selection["h"]
-        checks = evaluate_selection(segments, labels, k, h)
-        check_dicts = [_check_dict(c) for c in checks]
-        mismatches = [c for c in check_dicts if not c["ok"]]
-        return jsonify(
-            {
-                "selection": selection,
-                "checks": check_dicts,
-                "valid": not mismatches,
-                "mismatches": mismatches,
-            }
-        )
-
-    @app.get("/api/datasets/<int:dataset_id>/download")
-    def api_download(dataset_id: int):
-        dataset_row = db.get_dataset(dataset_id)
-        if dataset_row is None:
-            return jsonify({"error": "试轧档案不存在"}), 404
-
-        segments, labels, state = db.build_domain(dataset_id)
-        selection = state["selection"]
-        if selection is None:
-            return jsonify({"error": "尚未选择参数组，请先在第③步选择 k 与 h"}), 400
-
-        k, h = selection["k"], selection["h"]
-        # 关键：下载时一律以数据库中当前已保存的标注重新核验。
-        checks = evaluate_selection(segments, labels, k, h)
-        bad = [_check_dict(c) for c in checks if not c.ok]
-        if bad:
-            return (
-                jsonify(
-                    {
-                        "error": (
-                            f"所选参数 k={k}、h={h} 已不符合更正后的已保存标注，"
-                            "请更正标注或重新选择参数后再下载"
-                        ),
-                        "selection": {"k": k, "h": h},
-                        "mismatches": bad,
-                    }
-                ),
-                409,
-            )
-
-        csv_bytes = build_report_csv(
-            dataset_name=dataset_row["name"],
-            dataset_id=dataset_id,
-            k=k,
-            h=h,
-            checks=checks,
-        )
-        filename = report_filename(dataset_id, k, h)
-        quoted = quote(filename)
+    @app.get("/api/batches/<int:batch_id>/rounds/<int:round_no>.csv")
+    def api_round_csv(batch_id: int, round_no: int):
+        if db.get_batch(batch_id) is None:
+            return jsonify({"error": "盲测批次不存在"}), 404
+        filename, payload = returns.build_round_csv(batch_id, round_no)
         return Response(
-            csv_bytes,
+            payload,
             mimetype="text/csv",
             headers={
                 "Content-Disposition": (
-                    f"attachment; filename=report.csv; filename*=UTF-8''{quoted}"
-                ),
-                "X-Report-Basis": "saved-labels-and-records",
+                    f"attachment; filename=round{round_no}.csv; "
+                    f"filename*=UTF-8''{quote(filename)}"
+                )
             },
         )
 
-    # ------------------------------------------------------------- 错误
+    @app.post("/api/batches/<int:batch_id>/returns")
+    def api_submit_returns(batch_id: int):
+        if db.get_batch(batch_id) is None:
+            return jsonify({"error": "盲测批次不存在"}), 404
+        upload = request.files.get("file")
+        if upload is None or not upload.filename:
+            return jsonify({"error": "请选择实验室回传的 CSV 文件"}), 400
+        data = upload.read()
+        if not data.strip():
+            return jsonify({"error": "回传文件为空"}), 400
+        try:
+            parsed = parse_return_csv(data)
+        except CSVParseError as exc:
+            return jsonify({"error": str(exc)}), 400
+        result = returns.submit_returns(batch_id, list(parsed.rows))
+        return jsonify({**result, **_batch_detail(batch_id)})
+
+    @app.post("/api/batches/<int:batch_id>/reissue")
+    def api_reissue(batch_id: int):
+        if db.get_batch(batch_id) is None:
+            return jsonify({"error": "盲测批次不存在"}), 404
+        payload = request.get_json(silent=True) or {}
+        try:
+            specimen_id = _as_int(payload.get("specimen_id"), "试样")
+            round_no = _as_int(payload.get("round_no"), "轮次")
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        result = service.reissue_code(batch_id, specimen_id, round_no)
+        return jsonify({**result, **_batch_detail(batch_id)})
+
+    @app.post("/api/batches/<int:batch_id>/unblind")
+    def api_unblind(batch_id: int):
+        if db.get_batch(batch_id) is None:
+            return jsonify({"error": "盲测批次不存在"}), 404
+        return jsonify(service.unblind(batch_id))
+
+    @app.get("/api/batches/<int:batch_id>/result")
+    def api_result(batch_id: int):
+        if db.get_batch(batch_id) is None:
+            return jsonify({"error": "盲测批次不存在"}), 404
+        return jsonify(service.build_unblind_result(batch_id))
+
+    @app.get("/api/batches/<int:batch_id>/result.csv")
+    def api_result_csv(batch_id: int):
+        batch = db.get_batch(batch_id)
+        if batch is None:
+            return jsonify({"error": "盲测批次不存在"}), 404
+        result = service.build_unblind_result(batch_id)
+        dataset = db.get_dataset(batch["dataset_id"])
+        payload = report.unblind_csv(dataset["name"], result)
+        filename = f"盲测解盲结果_批次{batch_id}_{batch['seg_key']}.csv"
+        return Response(
+            payload,
+            mimetype="text/csv",
+            headers={
+                "Content-Disposition": (
+                    f"attachment; filename=result.csv; filename*=UTF-8''{quote(filename)}"
+                )
+            },
+        )
+
+    # ---------------------------------------------------------------- 错误
+
+    @app.errorhandler(service.BatchError)
+    def handle_batch_error(err: service.BatchError):
+        body = {"error": err.message, "code": err.code}
+        body.update(err.extra)
+        return jsonify(body), err.status
 
     @app.errorhandler(404)
     def not_found(_err):
@@ -386,46 +248,46 @@ def create_app(config: dict | None = None) -> Flask:
 
 
 def _as_int(value, field_name: str) -> int:
-    """严格把 JSON 输入转为非浮点 int（拒绝 1.5、'abc'、None）。"""
+    """严格把 JSON 输入转为 int（拒绝 1.5、'abc'、None、bool）。"""
     if isinstance(value, bool):
-        raise ValueError(f"{field_name} 必须是整数")
+        raise ValueError(f"{field_name}必须是整数")
     if isinstance(value, int):
         return value
     if isinstance(value, str) and value.strip().lstrip("+-").isdigit():
         return int(value.strip())
-    raise ValueError(f"{field_name} 必须是整数")
+    raise ValueError(f"{field_name}必须是整数")
 
 
-def _format_numbers(numbers: list[int]) -> str:
-    nums = sorted(numbers)
-    if len(nums) <= 20:
-        return "、".join(str(n) for n in nums)
-    return "、".join(str(n) for n in nums[:10]) + f" … 共 {len(nums)} 个"
-
-
-def _label_dict(row) -> dict:
+def _batch_dict(batch) -> dict:
     return {
-        "kind": row["kind"],
-        "start": row["start_meas"],
-        "end": row["end_meas"],
-        "updated_at": row["updated_at"],
+        "id": batch["id"],
+        "dataset_id": batch["dataset_id"],
+        "seg_key": batch["seg_key"],
+        "segment_id": batch["segment_id"],
+        "created_at": batch["created_at"],
+        "unblinded_at": batch["unblinded_at"],
+        "progress": service.progress(batch["id"]),
     }
 
 
-def _check_dict(check) -> dict:
+def _batch_detail(batch_id: int) -> dict:
+    batch = db.get_batch(batch_id)
     return {
-        "seg_key": check.seg_key,
-        "label_kind": check.label.kind,
-        "label_start": check.label.start,
-        "label_end": check.label.end,
-        "label_text": check.label.requirement_text(),
-        "first_alarm": check.first_alarm,
-        "first_alarm_text": check.first_alarm_text,
-        "max_accum": format(check.max_accum, "f"),
-        "ok": check.ok,
-        "reason": check.reason,
+        "batch_id": batch_id,
+        "dataset_id": batch["dataset_id"],
+        "seg_key": batch["seg_key"],
+        "segment_id": batch["segment_id"],
+        "created_at": batch["created_at"],
+        "unblinded_at": batch["unblinded_at"],
+        "progress": service.progress(batch_id),
+        "unblind": _unblind_or_none(batch_id),
     }
 
 
-# gunicorn / flask 入口
+def _unblind_or_none(batch_id: int) -> dict | None:
+    if db.get_batch(batch_id)["unblinded_at"] is None:
+        return None
+    return service.build_unblind_result(batch_id)
+
+
 application = create_app()

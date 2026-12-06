@@ -1,14 +1,14 @@
 services:
-  aluminum-quality-web:
+  blind-test-web:
     build: .
-    image: aluminum-thickness-warning:1.0
-    container_name: aluminum-quality-app
+    image: aluminum-thickness-blind-test:2.0
+    container_name: aluminum-blind-test
     ports:
       - "5000:5000"
     environment:
       - QUALITY_DB=/app/data/quality.db
     volumes:
-      # 试轧数据、标注与已选参数保存在宿主机 ./data，容器重建不丢
+      # 清单、批次、盲号、读数与解盲快照保存在宿主机 ./data，容器重建不丢
       - ./data:/app/data
     restart: unless-stopped
     healthcheck:

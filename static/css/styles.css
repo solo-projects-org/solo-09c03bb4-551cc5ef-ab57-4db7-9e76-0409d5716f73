@@ -428,3 +428,96 @@ table.grid td .h-input { width: 90px; padding: 6px 8px; border: 1px solid var(--
   .field input { width: 100%; }
   .field { flex: 1 1 140px; }
 }
+
+/* ------------------------------------------------------------ blind test v2 */
+
+.seg-card.selected-seg {
+  border-left: 4px solid var(--brand);
+  box-shadow: 0 0 0 2px rgba(15, 94, 140, .15);
+  background: #f7fbff;
+}
+
+.batch-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px dashed var(--line);
+}
+
+.batch-history { margin-top: 18px; }
+.batch-history h3 { font-size: 15px; margin: 0 0 8px; }
+
+.work-block {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  margin-top: 16px;
+}
+.work-block h3 { margin: 0 0 8px; font-size: 15.5px; }
+.work-block .hint, .hint { color: var(--ink-soft); font-size: 12.5px; }
+
+.progress-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  background: var(--brand-soft);
+  border: 1px solid #cfe3f1;
+  border-radius: 9px;
+}
+.progress-track {
+  flex: 1 1 160px;
+  height: 8px;
+  background: #d8e6f0;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress-fill { display: block; height: 100%; background: var(--ok); }
+
+.round-cell { display: flex; flex-direction: column; gap: 4px; }
+code.code {
+  font-size: 12.5px;
+  letter-spacing: .6px;
+  background: #f2f6fa;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 8px;
+  display: inline-block;
+}
+code.code.retired { text-decoration: line-through; color: var(--ink-soft); }
+.retired-row td { background: #fafbfd; color: var(--ink-soft); }
+
+.diff { font-weight: 700; font-family: Consolas, monospace; }
+.diff-pos { color: var(--accent); }
+.diff-neg { color: var(--brand); }
+
+.result-banner {
+  background: var(--ok-soft);
+  border: 1px solid #bfe3cb;
+  border-radius: 10px;
+  padding: 14px 18px;
+}
+.result-banner h3 { margin: 0 0 6px; font-size: 15px; color: #14532d; }
+
+.btn.danger {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.btn.danger:hover { background: #9a3412; border-color: #9a3412; }
+.btn.danger:disabled { opacity: .55; }
+
+.btn.ghost-dim {
+  background: #f5f8fb;
+  border-color: var(--line);
+  color: var(--ink-soft);
+}
+.btn.ghost-dim:hover { background: #eef2f7; }
+
+@media (max-width: 720px) {
+  .batch-row { align-items: stretch; }
+  .progress-track { flex-basis: 100%; }
+}

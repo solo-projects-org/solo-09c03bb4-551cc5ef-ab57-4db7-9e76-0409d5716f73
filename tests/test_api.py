@@ -1,239 +1,239 @@
-"""Flask API 端到端测试：上传/样例 -> 标注 -> 搜索 -> 选择 -> 下载 -> 更正失效拒绝。"""
+"""开批 / 盲号 / 补发 / 解盲的业务规则测试（Flask 测试客户端全链路）。"""
 
-import csv
 import io
 
+import pytest
+
 from tests.conftest import (
-    clear_all_labels,
-    label_all_canonical,
+    fill_all_rounds,
     load_sample_dataset,
+    open_batch,
+    submit_returns,
+    tagging,
 )
 
 
-def test_health_and_index_page(client):
-    assert client.get("/api/health").get_json() == {"ok": True, "service": "aluminum-thickness-warning"}
-    resp = client.get("/")
-    assert resp.status_code == 200
-    assert "厚度预警参数遴选" in resp.get_data(as_text=True)
+def test_health_page_and_sample_csv(client):
+    assert client.get("/api/health").get_json()["ok"] is True
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "两轮盲测比对" in page.get_data(as_text=True)
     assert client.get("/static/js/app.js").status_code == 200
     assert client.get("/static/css/styles.css").status_code == 200
+    sample = client.get("/api/sample.csv")
+    assert sample.status_code == 200
+    assert "换辊段号".encode("utf-8") in sample.data
+    assert "attachment" in sample.headers["Content-Disposition"]
 
 
-def test_sample_csv_route(client):
-    resp = client.get("/api/sample.csv")
-    assert resp.status_code == 200
-    assert "text/csv" in resp.headers["Content-Type"]
-    assert "换辊段号".encode("utf-8") in resp.data
-    assert "attachment" in resp.headers["Content-Disposition"]
-
-
-def test_upload_csv_endpoint_and_invalid_file(client):
-    data = (
-        "换辊段号,测次号,厚度偏差\n"
-        "S1,1,5\nS1,2,-3\nS1,3,8\n"
-    ).encode("utf-8-sig")
-    resp = client.post(
+def test_upload_validates_and_lists_dataset(client):
+    ok = client.post(
         "/api/datasets/upload",
-        data={"file": (io.BytesIO(data), "自定义试轧.csv")},
+        data={
+            "file": (
+                io.BytesIO("换辊段号,测次号,厚度偏差\nS1,1,5\nS1,2,-3\n".encode("utf-8-sig")),
+                "自定义清单.csv",
+            )
+        },
         content_type="multipart/form-data",
     )
-    assert resp.status_code == 201, resp.get_data(as_text=True)
-    body = resp.get_json()
-    assert body["segment_count"] == 1
-    assert body["measurement_count"] == 3
-    did = body["id"]
-    state = client.get(f"/api/datasets/{did}/state").get_json()
-    assert state["dataset"]["name"] == "自定义试轧"
-    assert state["segments"][0]["measurements"][1]["deviation"] == "-3"
+    assert ok.status_code == 201, ok.get_data(as_text=True)
+    body = ok.get_json()
+    assert body["segment_count"] == 1 and body["measurement_count"] == 2
+    listing = client.get("/api/datasets").get_json()
+    assert listing[0]["name"] == "自定义清单"
+    assert listing[0]["batch_count"] == 0
 
     bad = client.post(
         "/api/datasets/upload",
         data={"file": (io.BytesIO(b"a,b,c\n1,2,3\n"), "bad.csv")},
         content_type="multipart/form-data",
     )
-    assert bad.status_code == 400
-    assert "缺少必需列" in bad.get_json()["error"]
+    assert bad.status_code == 400 and "缺少必需列" in bad.get_json()["error"]
 
-    empty = client.post(
-        "/api/datasets/upload",
-        data={"file": (io.BytesIO(b""), "empty.csv")},
-        content_type="multipart/form-data",
+
+def test_open_batch_generates_two_unique_codes_per_specimen(client):
+    did, state = load_sample_dataset(client)
+    seg = state["segments"][0]  # HG-01, 1..10
+    bid = open_batch(client, seg["id"], 3, 5)
+    detail = client.get(f"/api/batches/{bid}").get_json()
+    assert detail["seg_key"] == "HG-01"
+    progress = detail["progress"]
+    assert progress["specimen_count"] == 3
+    assert progress["can_unblind"] is False
+
+    sheet = tagging(client, bid)
+    codes = []
+    for sp in sheet["specimens"]:
+        assert sp["meas_no"] in (3, 4, 5)
+        assert sp["round1"]["code"] != sp["round2"]["code"]
+        assert sp["round1"]["value_micron"] is None
+        codes += [sp["round1"]["code"], sp["round2"]["code"]]
+    assert len(codes) == 6 and len(set(codes)) == 6
+    # 编号格式：8 位，且不含易混的 0/1/I/O
+    assert all(len(c) == 8 and not set(c) & set("01IO") for c in codes)
+
+
+def test_open_batch_validation_rules(client):
+    did, state = load_sample_dataset(client)
+    seg = state["segments"][0]
+    assert client.post(
+        "/api/batches", json={"segment_id": 9999, "start": 1, "end": 2}
+    ).status_code == 404
+    assert client.post(
+        "/api/batches", json={"segment_id": seg["id"], "start": 2, "end": 1}
+    ).status_code == 400
+    r = client.post("/api/batches", json={"segment_id": seg["id"], "start": 1, "end": 99})
+    assert r.status_code == 400 and "实际存在的测次号" in r.get_json()["error"]
+    # 同一换辊段不允许并行两个未解盲批次
+    bid = open_batch(client, seg["id"], 1, 2)
+    r = client.post("/api/batches", json={"segment_id": seg["id"], "start": 3, "end": 4})
+    assert r.status_code == 409 and "未解盲" in r.get_json()["error"]
+    # 其它段可以继续开批
+    open_batch(client, state["segments"][1]["id"], 1, 2)
+    assert bid
+
+
+def test_returns_accept_same_value_resend_and_reject_conflict(client):
+    did, state = load_sample_dataset(client)
+    bid = open_batch(client, state["segments"][0]["id"], 1, 2)
+    sheet = tagging(client, bid)
+    codes = [(sp["round1"]["code"], "12.5") for sp in sheet["specimens"]]
+
+    first = submit_returns(client, bid, codes)
+    assert first.status_code == 200
+    assert first.get_json()["accepted"] == 2
+
+    again = submit_returns(client, bid, codes)
+    assert again.status_code == 200
+    assert again.get_json()["unchanged"] == 2
+    assert again.get_json()["accepted"] == 0
+
+    conflict = submit_returns(client, bid, [(codes[0][0], "13.0")])
+    assert conflict.status_code == 409
+    body = conflict.get_json()
+    assert body["code"] == "return_rejected"
+    assert "同号异值" in body["error"]
+    assert body["details"][0]["kind"] == "conflict"
+    # 整份退回：已收读数保持不变
+    sheet2 = tagging(client, bid)
+    assert sheet2["specimens"][0]["round1"]["value_micron"] == "12.5"
+
+
+def test_returns_reject_unknown_and_retired_codes_whole_file(client):
+    did, state = load_sample_dataset(client)
+    bid = open_batch(client, state["segments"][0]["id"], 1, 2)
+    other_bid = open_batch(client, state["segments"][1]["id"], 1, 2)
+    other_sheet = tagging(client, other_bid)
+    foreign_code = other_sheet["specimens"][0]["round1"]["code"]
+
+    # 非本轮盲号：另一批次的号混入
+    r = submit_returns(client, bid, [(foreign_code, "5")])
+    assert r.status_code == 409 and "非本轮盲号" in r.get_json()["error"]
+
+    # 有效号 + 未知号一起提交 -> 整份退回，有效号也不落库
+    sheet = tagging(client, bid)
+    good = (sheet["specimens"][0]["round1"]["code"], "1.5")
+    r = submit_returns(client, bid, [good, ("ZZZZZZZZ", "2")])
+    assert r.status_code == 409
+    assert {d["kind"] for d in r.get_json()["details"]} == {"unknown"}
+    assert tagging(client, bid)["specimens"][0]["round1"]["value_micron"] is None
+
+    # 作废盲号：补发后旧号单独回传整份退回
+    r = client.post(
+        f"/api/batches/{bid}/reissue",
+        json={"specimen_id": sheet["specimens"][0]["specimen_id"], "round_no": 1},
     )
-    assert empty.status_code == 400
+    assert r.status_code == 200
+    old_code = r.get_json()["old_code"]
+    new_code = r.get_json()["new_code"]
+    assert old_code != new_code
+    r = submit_returns(client, bid, [(old_code, "1.5")])
+    assert r.status_code == 409 and "作废盲号" in r.get_json()["error"]
+    assert new_code not in r.get_json()["error"]
 
 
-def test_label_validation_rules(client):
+def test_reissue_retires_old_reading_and_keeps_other_round(client):
     did, state = load_sample_dataset(client)
-    sid = state["segments"][0]["id"]  # HG-01, meas 1..10
+    bid = open_batch(client, state["segments"][0]["id"], 1, 2)
+    sheet = tagging(client, bid)
+    sp = sheet["specimens"][0]
+    # 先收第一轮，再补发第一轮：旧读数应退出本轮
+    r = submit_returns(client, bid, [(sp["round1"]["code"], "10")])
+    assert r.status_code == 200
+    assert tagging(client, bid)["specimens"][0]["round1"]["value_micron"] == "10"
 
-    # 非法类型
-    resp = client.put(f"/api/segments/{sid}/label", json={"kind": "maybe"})
-    assert resp.status_code == 400
+    reissue = client.post(
+        f"/api/batches/{bid}/reissue",
+        json={"specimen_id": sp["specimen_id"], "round_no": 1},
+    )
+    assert reissue.status_code == 200
+    body = reissue.get_json()
+    after = tagging(client, bid)
+    sp_after = after["specimens"][0]
+    assert sp_after["round1"]["code"] == body["new_code"]
+    assert sp_after["round1"]["value_micron"] is None  # 旧读数退出本轮
+    assert sp_after["retired"][0]["code"] == body["old_code"]
+    # 另一轮保持原盲号
+    assert sp_after["round2"]["code"] == sp["round2"]["code"]
+    assert after["progress"]["round1_received"] == 0
 
-    # 区间颠倒
-    resp = client.put(f"/api/segments/{sid}/label", json={"kind": "interval", "start": 8, "end": 3})
-    assert resp.status_code == 400 and "大于终点" in resp.get_json()["error"]
-
-    # 端点超出测次范围
-    resp = client.put(f"/api/segments/{sid}/label", json={"kind": "interval", "start": 1, "end": 99})
-    assert resp.status_code == 400 and "范围" in resp.get_json()["error"]
-
-    # 端点不是存在的测次号（样例为连续 1..10，此处用不存在的 11 被范围拦截；
-    # 构造一个有缺口的档案验证“必须是存在测次号”）
-    gap_csv = "换辊段号,测次号,厚度偏差\nG1,1,2\nG1,3,5\n".encode("utf-8")
-    up = client.post(
-        "/api/datasets/upload",
-        data={"file": (io.BytesIO(gap_csv), "gap.csv")},
-        content_type="multipart/form-data",
-    ).get_json()
-    gap_sid = client.get(f"/api/datasets/{up['id']}/state").get_json()["segments"][0]["id"]
-    resp = client.put(f"/api/segments/{gap_sid}/label",
-                      json={"kind": "interval", "start": 2, "end": 3})
-    assert resp.status_code == 400 and "存在的测次号" in resp.get_json()["error"]
-
-    # 段不存在
-    assert client.put("/api/segments/999999/label", json={"kind": "stable"}).status_code == 404
+    # 新一轮收满后，补发的旧号也随 new round 生效（同值重传按新号）
+    assert submit_returns(client, bid, [(body["new_code"], "10")]).status_code == 200
 
 
-def test_sample_endpoint_seeds_review_labels_and_search_ready(client):
+def test_reissue_validation(client):
     did, state = load_sample_dataset(client)
-    # 「载入样例」会附带配套复核标注，可直接搜索
-    assert state["labeled_count"] == 4
-    resp = client.post(f"/api/datasets/{did}/search", json={"k_max": 20, "h_max": 200})
-    assert resp.status_code == 200
-    assert resp.get_json()["feasible_count"] == 5
+    bid = open_batch(client, state["segments"][0]["id"], 1, 1)
+    sheet = tagging(client, bid)
+    sid = sheet["specimens"][0]["specimen_id"]
+    r = client.post(f"/api/batches/{bid}/reissue", json={"specimen_id": sid, "round_no": 3})
+    assert r.status_code == 400
+    r = client.post(f"/api/batches/{bid}/reissue", json={"specimen_id": 99999, "round_no": 1})
+    assert r.status_code == 404
+    r = client.post("/api/batches/9999/reissue", json={"specimen_id": sid, "round_no": 1})
+    assert r.status_code == 404
 
 
-def test_search_requires_all_labels_and_valid_bounds(client):
+def test_unblind_requires_all_values_then_freezes_result(client):
     did, state = load_sample_dataset(client)
-    # 清掉样例预填标注，模拟逐段标注进行到一半
-    clear_all_labels(client, state)
+    bid = open_batch(client, state["segments"][0]["id"], 1, 3)
+    sheet = tagging(client, bid)
+    codes = [(sp["round1"]["code"], "1.25") for sp in sheet["specimens"]]
 
-    # 未标注时搜索被拒
-    resp = client.post(f"/api/datasets/{did}/search", json={"k_max": 20, "h_max": 200})
-    assert resp.status_code == 400
-    assert set(resp.get_json()["unlabeled"]) == {"HG-01", "HG-02", "HG-03", "HG-04"}
+    # 只收第一轮 -> 不能解盲
+    assert submit_returns(client, bid, codes).status_code == 200
+    r = client.post(f"/api/batches/{bid}/unblind")
+    assert r.status_code == 409 and "未收齐两轮读数" in r.get_json()["error"]
+    assert client.get(f"/api/batches/{bid}/result").status_code == 409
 
-    id_by_key = label_all_canonical(client, did, state)
+    round2 = [(sp["round2"]["code"], v) for sp, v in zip(sheet["specimens"], ["2.25", "3.25", "4.25"])]
+    assert submit_returns(client, bid, round2).status_code == 200
+    assert client.get(f"/api/batches/{bid}").get_json()["progress"]["can_unblind"] is True
 
-    # k 上限超过 200 / 负数；h 上限非正
-    assert client.post(f"/api/datasets/{did}/search", json={"k_max": 201, "h_max": 200}).status_code == 400
-    assert client.post(f"/api/datasets/{did}/search", json={"k_max": -1, "h_max": 200}).status_code == 400
-    assert client.post(f"/api/datasets/{did}/search", json={"k_max": 20, "h_max": 0}).status_code == 400
+    r = client.post(f"/api/batches/{bid}/unblind")
+    assert r.status_code == 200
+    rows = r.get_json()["rows"]
+    assert [row["meas_no"] for row in rows] == [1, 2, 3]
+    assert [row["diff_micron"] for row in rows] == ["1.00", "2.00", "3.00"]
 
-    resp = client.post(f"/api/datasets/{did}/search", json={"k_max": 20, "h_max": 200})
-    assert resp.status_code == 200, resp.get_data(as_text=True)
-    body = resp.get_json()
-    assert body["k_candidates"] == 21
-    assert body["feasible_count"] == 5
-    assert [(r["k"], r["h_min"], r["h_max"]) for r in body["results"]] == [
-        (0, 29, 40),
-        (1, 24, 32),
-        (2, 19, 24),
-        (3, 14, 18),
-        (4, 12, 12),
-    ]
+    # 反复查看固定不变
+    again = client.get(f"/api/batches/{bid}/result").get_json()
+    assert again["rows"] == rows
+    # 解盲后再解盲幂等
+    assert client.post(f"/api/batches/{bid}/unblind").get_json()["rows"] == rows
+    # 解盲后补发 / 新读数均退回
+    reissue = client.post(
+        f"/api/batches/{bid}/reissue",
+        json={"specimen_id": sheet["specimens"][0]["specimen_id"], "round_no": 1},
+    )
+    assert reissue.status_code == 409 and "已解盲" in reissue.get_json()["error"]
+    r = submit_returns(client, bid, round2)
+    assert r.status_code == 409 and "已解盲" in r.get_json()["error"]
 
-    # k_max=200 允许且可完成枚举
-    resp200 = client.post(f"/api/datasets/{did}/search", json={"k_max": 200, "h_max": 500})
-    assert resp200.status_code == 200
-    assert resp200.get_json()["k_candidates"] == 201
-
-
-def test_full_select_download_correction_rejection_and_recovery(client):
-    did, state = load_sample_dataset(client)
-    id_by_key = label_all_canonical(client, did, state)
-
-    # 未选择时下载被拒
-    resp = client.get(f"/api/datasets/{did}/download")
-    assert resp.status_code == 400 and "尚未选择参数组" in resp.get_json()["error"]
-
-    # 直接选择一个不满足标注的参数 -> 409 且不落库
-    resp = client.put(f"/api/datasets/{did}/selection", json={"k": 4, "h": 1})
-    assert resp.status_code == 409
-    assert resp.get_json()["mismatches"]
-
-    # 选择可行的 k=4,h=12
-    resp = client.put(f"/api/datasets/{did}/selection", json={"k": 4, "h": 12})
-    assert resp.status_code == 200, resp.get_data(as_text=True)
-    body = resp.get_json()
-    assert all(c["ok"] for c in body["checks"])
-
-    # 预览有效，首报测次符合设计
-    preview = client.get(f"/api/datasets/{did}/preview").get_json()
-    assert preview["valid"] is True
-    alarm = {c["seg_key"]: c["first_alarm_text"] for c in preview["checks"]}
-    assert alarm == {"HG-01": "4", "HG-02": "9", "HG-03": "无报警", "HG-04": "6"}
-
-    # 下载报告
-    resp = client.get(f"/api/datasets/{did}/download")
-    assert resp.status_code == 200
-    assert resp.headers["Content-Type"].startswith("text/csv")
-    assert "filename*=UTF-8''" in resp.headers["Content-Disposition"]
-    assert b"\xef\xbb\xbf" == resp.data[:3]  # Excel 友好 BOM
-
-    text = resp.data.decode("utf-8-sig")
-    rows = list(csv.reader(io.StringIO(text)))
-    table = [r for r in rows if r and r[0] in ("HG-01", "HG-02", "HG-03", "HG-04")]
-    report = {r[0]: r for r in table}
-    assert report["HG-01"][4] == "4"
-    assert report["HG-02"][4] == "9"
-    assert report["HG-03"][4] == "无报警"
-    assert report["HG-04"][4] == "6"
-    assert all(r[6] == "符合" for r in table)
-    assert "k=4" in text and "h=12" in text
-
-    # ---- 更正 HG-01 标注为 [6,7]（比实际首报 4 更晚），已保存的 k=4,h=12 随之失效 ----
-    sid_01 = id_by_key["HG-01"]
-    resp = client.put(f"/api/segments/{sid_01}/label",
-                      json={"kind": "interval", "start": 6, "end": 7})
-    assert resp.status_code == 200
-
-    preview = client.get(f"/api/datasets/{did}/preview").get_json()
-    assert preview["valid"] is False
-    assert any(m["seg_key"] == "HG-01" and "早于区间起点" in m["reason"]
-               for m in preview["mismatches"])
-
-    # 下载必须被拒绝，并指出不符的段
-    resp = client.get(f"/api/datasets/{did}/download")
-    assert resp.status_code == 409
-    payload = resp.get_json()
-    assert "已不符合更正后的已保存标注" in payload["error"]
-    assert [m["seg_key"] for m in payload["mismatches"]] == ["HG-01"]
-    assert "早于区间起点 6" in payload["mismatches"][0]["reason"]
-
-    # 选择仍然是原来的 k=4,h=12（更正不会偷偷改选择）
-    sel = client.get(f"/api/datasets/{did}/state").get_json()["selection"]
-    assert sel == {"k": 4, "h": 12, "updated_at": sel["updated_at"]}
-
-    # ---- 把标注更正回 [4,5]，同一选择重新有效，下载恢复 ----
-    resp = client.put(f"/api/segments/{sid_01}/label",
-                      json={"kind": "interval", "start": 4, "end": 5})
-    assert resp.status_code == 200
-    resp = client.get(f"/api/datasets/{did}/download")
-    assert resp.status_code == 200
-    assert resp.data[:3] == b"\xef\xbb\xbf"
-
-
-def test_multiple_datasets_and_switching(client):
-    d1, state1 = load_sample_dataset(client)
-    d2, state2 = load_sample_dataset(client)
-    assert d1 != d2
-    listing = client.get("/api/datasets").get_json()
-    assert [d["id"] for d in listing][:2] == [d2, d1]  # 最新在前
-    # 两个样例档案都带预填标注，且各自独立
-    assert client.get(f"/api/datasets/{d1}/state").get_json()["labeled_count"] == 4
-    assert client.get(f"/api/datasets/{d2}/state").get_json()["labeled_count"] == 4
-
-    # 清空 d1 的标注不影响 d2，验证档案间标注隔离
-    clear_all_labels(client, state1)
-    assert client.get(f"/api/datasets/{d1}/state").get_json()["labeled_count"] == 0
-    assert client.get(f"/api/datasets/{d2}/state").get_json()["labeled_count"] == 4
-    label_all_canonical(client, d1, client.get(f"/api/datasets/{d1}/state").get_json())
-    assert client.get(f"/api/datasets/{d1}/state").get_json()["labeled_count"] == 4
-
-
-def test_unknown_dataset_returns_404(client):
-    assert client.get("/api/datasets/9999/state").status_code == 404
-    assert client.post("/api/datasets/9999/search", json={"k_max": 1, "h_max": 1}).status_code == 404
-    assert client.get("/api/datasets/9999/download").status_code == 404
+    # CSV 导出内容与结果一致
+    csv_resp = client.get(f"/api/batches/{bid}/result.csv")
+    assert csv_resp.status_code == 200
+    assert csv_resp.data[:3] == b"\xef\xbb\xbf"
+    text = csv_resp.data.decode("utf-8-sig")
+    assert "差值" in text and "3.00" in text

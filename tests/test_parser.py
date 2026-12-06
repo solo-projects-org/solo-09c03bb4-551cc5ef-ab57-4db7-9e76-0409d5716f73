@@ -1,64 +1,86 @@
-"""CSV 解析测试：中文表头、BOM、别名、编码与错误输入。"""
+"""盲号与回传 CSV 的单元测试。"""
+
+from decimal import Decimal
 
 import pytest
 
-from app.parser import CSVParseError, load_sample_bytes, parse_csv
+from app.codes import CODE_ALPHABET, generate_code, is_valid_code_shape, normalize_code
+from app.parser import CSVParseError, load_sample_bytes, parse_records_csv, parse_return_csv
+from app.returns import build_round_csv
 
 
-def test_parse_builtin_sample():
-    parsed = parse_csv(load_sample_bytes())
-    assert parsed.headers[0].lstrip("﻿") == "换辊段号"
-    assert len(parsed.rows) == 40
-    assert parsed.segment_keys() == ["HG-01", "HG-02", "HG-03", "HG-04"]
-    first = parsed.rows[0]
-    assert (first.seg_key, first.meas_no) == ("HG-01", 1)
-    assert first.deviation == 6
-    # 负偏差保留
-    neg = [r for r in parsed.rows if r.seg_key == "HG-02" and r.meas_no == 3][0]
-    assert neg.deviation == -2
+def test_codes_are_random_unique_and_normalized():
+    seen = {generate_code() for _ in range(500)}
+    assert len(seen) == 500
+    assert all(is_valid_code_shape(c) for c in seen)
+    # 不含 0/1/I/O，便于人工抄写
+    assert set("".join(seen)).isdisjoint(set("01IO"))
+    assert normalize_code(" abcd2345 ") == "ABCD2345"
+    assert normalize_code(None) == ""
 
 
-def test_parse_english_headers_with_bom_and_decimal():
-    data = "﻿segment,measurement,deviation\nA,1,2.5\nA,2,-1.25\n".encode("utf-8")
-    parsed = parse_csv(data)
-    assert parsed.segment_keys() == ["A"]
-    assert [(r.meas_no, str(r.deviation)) for r in parsed.rows] == [
-        (1, "2.5"),
-        (2, "-1.25"),
-    ]
-
-
-def test_parse_gb18030_encoded_chinese_headers():
-    text = "换辊段号,测次号,厚度偏差\n段甲,1,3\n段甲,2,-4\n"
-    parsed = parse_csv(text.encode("gb18030"))
-    assert parsed.segment_keys() == ["段甲"]
-    assert parsed.rows[1].deviation == -4
-
-
-def test_missing_required_column():
+def test_parse_records_rejects_missing_columns_and_duplicates():
     with pytest.raises(CSVParseError, match="缺少必需列"):
-        parse_csv("换辊段号,测次号,温度\nA,1,10\n")
-
-
-def test_duplicate_measurement_rejected():
+        parse_records_csv("换辊段号,温度\nA,1\n")
     with pytest.raises(CSVParseError, match="重复"):
-        parse_csv("换辊段号,测次号,厚度偏差\nA,1,1\nA,1,2\n")
-
-
-def test_bad_deviation_and_meas_no():
-    with pytest.raises(CSVParseError, match="厚度偏差"):
-        parse_csv("换辊段号,测次号,厚度偏差\nA,1,abc\n")
+        parse_records_csv("换辊段号,测次号\nA,1\nA,1\n")
     with pytest.raises(CSVParseError, match="测次号"):
-        parse_csv("换辊段号,测次号,厚度偏差\nA,x,1\n")
+        parse_records_csv("换辊段号,测次号\nA,x\n")
 
 
-def test_empty_file_and_header_only():
-    with pytest.raises(CSVParseError):
-        parse_csv("")
-    with pytest.raises(CSVParseError, match="没有试轧数据"):
-        parse_csv("换辊段号,测次号,厚度偏差\n")
+def test_records_deviation_column_is_optional():
+    parsed = parse_records_csv("segment,measurement\nS,1\nS,2\n")
+    assert parsed.rows[0].deviation is None
+    assert parsed.rows[1].meas_no == 2
 
 
-def test_tolerates_unit_suffix_and_fullwidth_sign():
-    parsed = parse_csv("换辊段号,测次号,厚度偏差\nA,1,＋3 μm\nA,2,-2um\n")
-    assert [str(r.deviation) for r in parsed.rows] == ["3", "-2"]
+def test_parse_return_csv_aliases_and_units():
+    parsed = parse_return_csv(
+        "code,deviation\nabcd2345, 12.5\nABCD2346,-3 um\n".encode("gb18030")
+    )
+    assert parsed.rows[0].code == "ABCD2345"
+    assert parsed.rows[0].value == Decimal("12.5")
+    assert parsed.rows[1].value == Decimal("-3")
+    with pytest.raises(CSVParseError, match="缺少必需列"):
+        parse_return_csv("盲号,温度\nA,1\n")
+    with pytest.raises(CSVParseError, match="厚度偏差"):
+        parse_return_csv("盲号,厚度偏差\nA,abc\n")
+
+
+def test_sample_bytes_are_parseable():
+    parsed = parse_records_csv(load_sample_bytes())
+    assert parsed.segment_keys() == ["HG-01", "HG-02", "HG-03", "HG-04"]
+    assert len(parsed.rows) == 40
+
+
+def test_round_csv_shuffles_rows_and_only_contains_round_codes(app, monkeypatch):
+    # build_round_csv 通过 flask 连接查库，放入 app context 中测试
+    from app import db
+
+    with app.app_context():
+        parsed = parse_records_csv(load_sample_bytes())
+        did = db.create_dataset("t", parsed)
+        segment_id = db.get_segments(did)[0]["id"]
+        from app.service import open_batch
+
+        batch_id = open_batch(segment_id, 1, 10)
+
+        def rows(rn):
+            return [
+                r["code"]
+                for r in db.get_db().execute(
+                    "SELECT code FROM codes WHERE batch_id=? AND round_no=? "
+                    "AND retired_at IS NULL",
+                    (batch_id, rn),
+                ).fetchall()
+            ]
+
+        filename, payload = build_round_csv(batch_id, 1, seed=7)
+        text = payload.decode("utf-8-sig").strip().splitlines()
+        assert text[0] == "盲号"
+        body = text[1:]
+        assert sorted(body) == sorted(rows(1))
+        assert len(body) == 10
+        # 不含段号/测次号字样
+        assert "HG-01" not in payload.decode("utf-8-sig")
+        assert "#" not in payload.decode("utf-8-sig")
